@@ -1,0 +1,11 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+
+# Editor / scratch files
+prompt
+prompt~
+*~
+
+# Local audit database (lives in ~/.rainfix, but ignore stray copies)
+*.db
