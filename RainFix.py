@@ -39,6 +39,9 @@ AUDIT_DB = os.path.join(AUDIT_DIR, "changes.db")
 # copied verbatim from the template (most recent real) record.
 RAIN_COLS = {"rain", "rainRate"}
 
+# Marker emitted by sqlite3 `.nullvalue` so SQL NULLs survive line-mode parsing.
+NULL_SENTINEL = "__RAINFIX_NULL__"
+
 
 # ---- Small helpers --------------------------------------------------------
 
@@ -60,6 +63,43 @@ def parseTime(s):
 def fmtTime(epoch):
     """Format an epoch as a readable UTC string."""
     return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def coerceValue(s):
+    """Coerce a sqlite3 line-mode text value back to None/int/float/str."""
+    if s == NULL_SENTINEL:
+        return None
+    try:
+        return int(s)
+    except ValueError:
+        pass
+    try:
+        return float(s)
+    except ValueError:
+        return s
+
+
+def parseLineMode(text):
+    """Parse sqlite3 `.mode line` output into a list of dict rows.
+
+    Line mode prints one 'colName = value' per line, records separated by a
+    blank line. Values are coerced to match the old JSON output's typing.
+    """
+    rows = []
+    cur = {}
+    for line in text.splitlines():
+        if not line.strip():
+            if cur:
+                rows.append(cur)
+                cur = {}
+            continue
+        key, sep, val = line.partition(" = ")
+        if not sep:
+            continue  # not a 'name = value' line; ignore
+        cur[key.strip()] = coerceValue(val)
+    if cur:
+        rows.append(cur)
+    return rows
 
 
 def sqlLiteral(v):
@@ -84,17 +124,27 @@ class Remote:
         self.db = db
 
     def _run(self, argv, **kw):
+        # Normalize Python 3.7+ kwargs for compatibility with 3.6.
+        if kw.pop("capture_output", False):
+            kw.setdefault("stdout", subprocess.PIPE)
+            kw.setdefault("stderr", subprocess.PIPE)
+        if "text" in kw:
+            kw["universal_newlines"] = kw.pop("text")
         return subprocess.run(argv, **kw)
 
     def query(self, sql):
-        """Run a SELECT remotely and return a list of dict rows (via sqlite3 -json)."""
-        remoteCmd = f"sqlite3 -json {self.db} {shlexQuote(sql)}"
-        cp = self._run(["ssh", self.host, remoteCmd],
-                       capture_output=True, text=True)
+        """Run a SELECT remotely and return a list of dict rows.
+
+        Uses sqlite3's `.mode line` output (supported by very old sqlite3
+        builds, unlike `-json`) with a NULL sentinel so NULLs survive, then
+        coerces each value back to int/float/str/None.
+        """
+        script = ".mode line\n.nullvalue %s\n%s;\n" % (NULL_SENTINEL, sql)
+        cp = self._run(["ssh", self.host, f"sqlite3 {self.db}"],
+                       input=script, capture_output=True, text=True)
         if cp.returncode != 0:
             fail(f"remote query failed: {cp.stderr.strip()}")
-        out = cp.stdout.strip()
-        return json.loads(out) if out else []
+        return parseLineMode(cp.stdout)
 
     def execScript(self, script):
         """Pipe a multi-statement SQL script to the remote sqlite3 over stdin."""
@@ -115,19 +165,30 @@ class Remote:
             fail("could not create remote backup; aborting")
         print(f"  backup: {dst} (on RPi)")
 
-    def sudo(self, args, label):
-        """Run `sudo <args>` remotely; passwordless first, then interactive TTY."""
+    def sudo(self, args, label, check=True, stdinData=None):
+        """Run `sudo <args>` remotely; passwordless first, then interactive TTY.
+
+        Returns True on success. When check is False, a failure returns False
+        instead of aborting the program. stdinData, if given, is fed to the
+        command on the passwordless attempt (e.g. "y\\n" to auto-answer a
+        confirmation prompt); on the interactive TTY fallback the user types it.
+        """
         joined = " ".join(shlexQuote(a) for a in args)
-        # Try non-interactive sudo.
+        # Try non-interactive sudo (auto-answering any prompt via stdinData).
         cp = self._run(["ssh", self.host, f"sudo -n {joined}"],
-                       capture_output=True, text=True)
+                       input=stdinData, capture_output=True, text=True)
         if cp.returncode == 0:
-            return
+            return True
         # Fall back to an interactive TTY so the user can type a password.
         print(f"  (passwordless sudo unavailable for: {label}; prompting for password)")
+        if stdinData:
+            print("    (if asked 'Proceed (y/n)?', type: y)")
         cp = self._run(["ssh", "-t", self.host, f"sudo {joined}"])
-        if cp.returncode != 0:
+        if cp.returncode == 0:
+            return True
+        if check:
             fail(f"sudo command failed: {label}")
+        return False
 
     def detectRebuildCmd(self):
         """Return the WeeWX daily-summary rebuild command prefix for this RPi."""
@@ -327,7 +388,13 @@ def buildUndoScript(records):
 # ---- WeeWX service / rebuild orchestration --------------------------------
 
 def rebuildDaily(remote, start, end):
-    """Rebuild WeeWX daily summaries over the affected date range."""
+    """Rebuild WeeWX daily summaries over the affected date range.
+
+    Non-fatal: the archive edit is already committed and logged by the time we
+    get here, so a rebuild failure only warns (reports may be stale) and prints
+    the command to run by hand. Runs the rebuild under `env LC_ALL=C LANG=C` so
+    a locale forwarded over SSH can't break WeeWX's setlocale() at startup.
+    """
     cmd = remote.detectRebuildCmd()
     if cmd is None:
         print("  WARNING: neither weectl nor wee_database found; "
@@ -335,18 +402,29 @@ def rebuildDaily(remote, start, end):
         return
     fromDate = datetime.fromtimestamp(start, tz=timezone.utc).strftime("%Y-%m-%d")
     toDate = datetime.fromtimestamp(end, tz=timezone.utc).strftime("%Y-%m-%d")
-    args = cmd + [f"--from={fromDate}", f"--to={toDate}", "-y"]
+    base = ["env", "LC_ALL=C", "LANG=C"] + cmd + [f"--from={fromDate}", f"--to={toDate}"]
+    if cmd[0] == "weectl":
+        # WeeWX 5: weectl supports a non-interactive yes flag.
+        args, stdinData = base + ["-y"], None
+    else:
+        # WeeWX 4: wee_database has no -y; it prompts "Proceed (y/n)?".
+        args, stdinData = base, "y\n"
     print(f"  rebuilding daily summaries {fromDate}..{toDate}")
-    remote.sudo(args, "rebuild daily summaries")
+    if not remote.sudo(args, "rebuild daily summaries", check=False, stdinData=stdinData):
+        manual = "ssh -t %s 'sudo %s'" % (remote.host, " ".join(args))
+        print("  WARNING: daily-summary rebuild failed. The archive change IS saved")
+        print("           and logged, but reports/graphs may show stale totals until")
+        print("           you rebuild manually:")
+        print("           " + manual)
 
 
-def withWeewxStopped(remote, body, start, end):
-    """Stop weewx, run `body()`, rebuild daily summaries, always restart weewx."""
+def withWeewxStopped(remote, body):
+    """Stop weewx, run body() (which performs the edit, logging, and rebuild),
+    then always restart weewx."""
     print("  stopping weewx")
     remote.sudo(["systemctl", "stop", WEEWX_SERVICE], "stop weewx")
     try:
         body()
-        rebuildDaily(remote, start, end)
     finally:
         print("  starting weewx")
         remote.sudo(["systemctl", "start", WEEWX_SERVICE], "start weewx")
@@ -387,19 +465,25 @@ def doApply(remote, startStr, endStr, amount, dryRun, doBackup):
         remote.backup()
 
     script = buildApplyScript(records)
-    withWeewxStopped(remote, lambda: remote.execScript(script), start, end)
+    result = {}
 
-    modId = recordModification(start, end, amount, original, rate, records)
-    print(f"Done. Logged as modification #{modId}.")
+    def body():
+        remote.execScript(script)               # atomic transaction; DB now changed
+        # Log immediately so the change is undoable even if the rebuild fails.
+        result["id"] = recordModification(start, end, amount, original, rate, records)
+        print(f"  logged as modification #{result['id']}")
+        rebuildDaily(remote, start, end)        # non-fatal
+
+    withWeewxStopped(remote, body)
+    print(f"Done. Modification #{result.get('id', '?')} applied.")
 
 
 def doUndo(remote, offset, dryRun):
     """Undo the modification `offset` steps back from the most recent (0 = latest)."""
     conn = auditConn()
-    rows = conn.execute(
-        "SELECT * FROM modifications ORDER BY id DESC"
-    ).fetchall()
-    cols = [c[0] for c in conn.description]
+    cur = conn.execute("SELECT * FROM modifications ORDER BY id DESC")
+    rows = cur.fetchall()
+    cols = [c[0] for c in cur.description]
     if not rows:
         conn.close()
         fail("no modifications recorded; nothing to undo")
@@ -425,13 +509,19 @@ def doUndo(remote, offset, dryRun):
         return
 
     script = buildUndoScript(records)
-    withWeewxStopped(remote, lambda: remote.execScript(script), start, end)
 
-    conn.execute(
-        "UPDATE modifications SET undone=1, undone_at=? WHERE id=?",
-        (int(datetime.now(tz=timezone.utc).timestamp()), mod["id"]),
-    )
-    conn.commit()
+    def body():
+        remote.execScript(script)               # atomic transaction; DB now reverted
+        # Mark undone immediately so state is consistent even if rebuild fails.
+        conn.execute(
+            "UPDATE modifications SET undone=1, undone_at=? WHERE id=?",
+            (int(datetime.now(tz=timezone.utc).timestamp()), mod["id"]),
+        )
+        conn.commit()
+        print(f"  marked modification #{mod['id']} undone")
+        rebuildDaily(remote, start, end)        # non-fatal
+
+    withWeewxStopped(remote, body)
     conn.close()
     print(f"Done. Modification #{mod['id']} undone.")
 
